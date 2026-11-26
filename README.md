@@ -7,6 +7,34 @@
 
 自制场景通过真实回环 HTTP 启动一个慢请求，再摘流、检查新旧请求：
 
+## RollingDrain
+
+`RollingDrain(floors, workers)` 在多个异构实例之间按配置顺序选路，同时保住
+每类请求的最低在途并发。`workers` 依次提供
+`(worker_id, capacity, lanes, app)`；WSGI 入口从 `environ["drain.lane"]`
+读取预标记类别，不解析 URL 或请求体。
+
+```python
+gate = RollingDrain(
+    {"api": 2, "batch": 0},
+    [
+        ("web-1", 4, {"api", "batch"}, app_one),
+        ("web-2", 2, {"api"}, app_two),
+    ],
+)
+server = make_server("127.0.0.1", 8000, gate)
+
+if gate.begin("web-1"):
+    gate.wait("web-1", timeout=30)
+```
+
+选路会原子预留第一个“放入该请求后，所有类别缺口仍能由剩余空闲兼容槽同时
+补齐”的实例；不安全的空位会被跳过。无法安全放行时返回 `503 no safe slot`，
+未知类别返回 `400 unknown lane`。响应槽位一直持有到响应耗尽或提前关闭后的
+底层清理完成。
+
+以下命令运行全部标准库测试（包括回环 HTTP、并发抢占和 WSGI 生命周期用例）：
+
 Python 3.9+，仅标准库。从仓库根目录运行：
 
 ```sh
