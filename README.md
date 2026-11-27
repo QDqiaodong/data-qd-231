@@ -33,6 +33,16 @@ if gate.begin("web-1"):
 未知类别返回 `400 unknown lane`。响应槽位一直持有到响应耗尽或提前关闭后的
 底层清理完成。
 
+## ExportSpool
+
+`ExportSpool(app, directory, byte_budget)` 应包在 `RollingDrain` 外层。
+可信服务端用整数 `environ["export.length"]`（1 到 64 MiB，不含布尔值）标记
+准确的导出长度；未标记请求原样透传。对于带匹配 `Content-Length` 的 HTTP 200，
+中间件在提交响应头前读完整源响应、核对长度并完成源响应清理，然后从
+`directory` 中的临时文件分块下发。若无法立即为整个声明长度取得预算，则不等待
+慢客户端，也不预读验证，直接把同一源迭代器的响应流式返回。暂存文件和预算在
+暂存响应真正耗尽或被提前关闭时归还。
+
 以下命令运行全部标准库测试（包括回环 HTTP、并发抢占和 WSGI 生命周期用例）：
 
 Python 3.9+，仅标准库。从仓库根目录运行：
