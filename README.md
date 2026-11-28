@@ -33,6 +33,48 @@ if gate.begin("web-1"):
 未知类别返回 `400 unknown lane`。响应槽位一直持有到响应耗尽或提前关闭后的
 底层清理完成。
 
+### 驻留游标交接
+
+长时导入的多步任务可以把断点游标留在某个工作实例里。构造时用
+`RollingDrain(floors, workers, residents=..., residency=...)` 声明固定键及其
+初始归属，并用每实例的 `(limit, snapshot, restore, discard)` 回调读写游标：
+
+```python
+def cursor_callbacks(store):
+    return (
+        lambda key: store[key],                # snapshot -> bytes (<= 64 KiB)
+        lambda key, data: store.__setitem__(key, data),  # restore
+        lambda key: store.pop(key, None),      # discard (missing is fine)
+    )
+
+gate = RollingDrain(
+    {"import": 1},
+    [("web-1", 2, {"import"}, app_one), ("web-2", 2, {"import"}, app_two)],
+    residents=[("job-42", "import", "web-1")],
+    residency={
+        "web-1": (1,) + cursor_callbacks(store_one),
+        "web-2": (1,) + cursor_callbacks(store_two),
+    },
+)
+
+# 部署：只有可信服务端给续跑请求写上 environ["drain.resident"] = "job-42"；
+# 未标记请求照常按类别选路与保底。
+if gate.begin("web-1"):
+    # begin 同时保证游标都有安置方案，否则拒绝且不改变路由。
+    while not all(gate.handoff(key) for key in ("job-42",)):
+        ...  # 取快照/写入/清除失败或目标正在退场：保留原游标，稍后重试
+    if gate.wait("web-1", timeout=30):   # 已退场、响应清理完、游标与副本
+        stop_instance("web-1")            # 真正删除后，才可停实例
+```
+
+标记请求只会在该键当前持有者上占用普通请求槽，同键至多一个在途请求；键未知、
+非法或类别不符返回 `400 unknown resident`，持有者退场、同键忙、交接未完成或
+无安全槽返回 `503 resident unavailable`，这两类拒绝都不调用应用、不重放已放行
+的请求。驻留名额与请求槽相互独立，且不占类别保底。`handoff(key)` 返回真表示
+旧副本已清除、新持有者已完整安装；返回假时不会留下半成品，由部署方重试。
+`wait(worker_id, 0)` 只有在上述清理全部完成后才为真。
+
+
 ## ExportSpool
 
 `ExportSpool(app, directory, byte_budget)` 应包在 `RollingDrain` 外层。
