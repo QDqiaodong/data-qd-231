@@ -119,6 +119,51 @@ stream.close()  # 提前关闭会停止发起新探测并回收在途响应
 `ValueError` 拒绝且不调用应用。结果流可迭代、可 `close()`，提前关闭后不会再
 发起新探测，已进入的应用调用允许自然返回后再清理。
 
+## ArtifactRelay
+
+`ArtifactRelay(block_bytes, length, digests, mirrors, max_opens, max_replay_blocks)`
+是挂在独立下载路由上的 WSGI 应用，只服务一个固定版本的不可变制品；前端只把无请求
+正文、无查询串、无 Range 或条件头的 GET 转给它。制品按 `block_bytes`（1–4096）切成
+至多 256 块（末块可短），`digests` 是发布方给出的每块 SHA-256 原始 32 字节摘要。
+
+```python
+relay = ArtifactRelay(
+    block_bytes=4096,
+    length=len(image_bytes),
+    digests=publisher_digests,          # 每块一个 32 字节摘要
+    mirrors=[                           # 窗口为块号半开区间 [first, stop)
+        ("primary", 0, n_blocks, gate_primary),
+        ("replica", 0, n_blocks, gate_replica),
+    ],
+    max_opens=3,                        # 每次下载允许的镜像调用次数（失败也算）
+    max_replay_blocks=2,                # 每次下载允许回读已交付块位置的块数
+)
+# 部署：application = relay（独立下载路由）
+```
+
+镜像是普通 WSGI 应用（可直接用 `RollingDrain` 包装，接力层不接触其内部槽位）。每次
+调用都复制调用方 environ、保留 `drain.lane` 并写入 `environ["relay.window"] =
+(first, stop)`；镜像只能从窗口起点顺序产出每块 bytes，成功为 200 且带覆盖整个窗口
+的 `Content-Length`，不使用 `write()`。同一下载同时至多持有一个镜像响应，旧响应
+关闭完成后才调用替代镜像；接力层可提前关闭镜像但不越过窗口读。
+
+每块先核对摘要再按块序流式交付；第一个可交付块之前不发头，成功头是 200 加整份
+`Content-Length`，不转发镜像头。产出一个非尾块后下游不再取数据就不继续读镜像；每
+次下载至多暂持两个正文块，不保留已发出的前缀。**制品最后一块等它所在镜像关闭成功
+才交付**；关闭失败时该块尚未交付，可换镜像重取（不算回读）。同长度块与摘要不符是
+该镜像的内容损坏证据：丢弃坏块、本实例内立即隔离且不再接单；已准入的其他响应不
+中止，仍逐块校验。非 200、头声明错误、提前结束、块类型或长度不符、应用/迭代/关闭
+抛出的普通异常只是本次下载的镜像故障，不隔离；已发现的摘要不符不被随后的关闭错误
+抹掉。
+
+两个配额都按客户端下载计算：调用镜像消耗一次打开（失败也算）；对已交付块位置的
+回读尝试先扣额度再读（无论是否取到），回读块只核验不重发。配置首项未被隔离且有整
+份制品时首次必用它。只要从当前进度还有不超剩余配额的窗口组合就续接，不因首个可
+衔接窗口会走进死路而中断；无可行续接且尚未开始输出时返回 503、正文
+`artifact unavailable`，已开始输出则抛 `artifact_relay.TransferInterrupted`，不
+伪造完整响应。响应可 `close()`；正常结束、失败或下游提前关闭都只清理一次、不泄漏
+镜像槽，关闭不会启动新镜像，也不会为关闭去读取或重试。
+
 ## 以下命令运行全部标准库测试（包括回环 HTTP、并发抢占和 WSGI 生命周期用例）：
 
 Python 3.9+，仅标准库。从仓库根目录运行：
