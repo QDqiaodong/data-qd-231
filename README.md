@@ -83,7 +83,43 @@ cache = ReadCache(spool, byte_budget=16 * 1024 * 1024, ttl=300, clock=time.monot
 预算为 0–16 MiB，同时受管请求至多 64 个，进程内不保留临时文件、外部存储或随
 历史键数增长的失效记录。
 
-以下命令运行全部标准库测试（包括回环 HTTP、并发抢占和 WSGI 生命周期用例）：
+## ProbeBatch
+
+`ProbeBatch(app, max_parallel, reorder_bytes)` 对任意普通 WSGI 应用（可直接传
+`RollingDrain`）执行一份带依赖的只读探测清单，只使用 Python 3.9+ 标准库的
+进程内线程，不引入进程、外部服务或落盘。
+
+```python
+from probe_batch import ProbeBatch
+
+probes = [
+    # (probe_id, path, lane, needs, size)
+    ("summary", "/summary", "query", {"shard-a", "shard-b"}, 64),
+    ("shard-a", "/shard/a", "query", set(), 128),
+    ("shard-b", "/shard/b", "query", set(), 128),
+]
+stream = ProbeBatch(gate, max_parallel=3, reorder_bytes=256).run(environ, probes)
+for probe_id, outcome, status, body in stream:
+    ...  # 严格按清单顺序交付
+stream.close()  # 提前关闭会停止发起新探测并回收在途响应
+```
+
+`needs` 允许引用清单后方的标识；一个探测只有在所有前置的响应都被完整读尽
+**并完成 WSGI 清理**后才会发起。前置失败（`http_error`/`source_error`）会让
+依赖它的后继以 `blocked` 跳过且不发请求，无关分支照常执行。结果元组为
+`(probe_id, outcome, status, body)`：成功是 `("ok", 200, 完整 bytes)`；非 200 是
+`("http_error", 实际状态码, b"")`（不消费正文）；应用/迭代/清理异常或 200 正文
+长度与声明不符是 `("source_error", None, b"")`；未调用的依赖失败项是
+`("blocked", None, b"")`。
+
+空间上，同时在途的应用调用/响应不超过 `max_parallel`（1–4）；交付游标处的探测
+拥有自己的正文工作空间（至多 65536 字节），其余已取得、待交付的正文合计不超过
+`reorder_bytes`。无法在该预算内保守保证逐前缀可交付的清单会在第一次应用调用前
+抛 `ValueError`；重复标识、未知依赖、环以及任何不合法的清单或配置同样以
+`ValueError` 拒绝且不调用应用。结果流可迭代、可 `close()`，提前关闭后不会再
+发起新探测，已进入的应用调用允许自然返回后再清理。
+
+## 以下命令运行全部标准库测试（包括回环 HTTP、并发抢占和 WSGI 生命周期用例）：
 
 Python 3.9+，仅标准库。从仓库根目录运行：
 
